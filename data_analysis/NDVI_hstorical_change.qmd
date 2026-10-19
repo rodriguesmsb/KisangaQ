@@ -1,0 +1,183 @@
+---
+title: "Historical NDVI trends by municipality"
+format: html
+---
+
+# Objectives
+
+Estimate NDVI trends separately for each Brazilian municipality (`CD_MUN`).
+Monthly observations follow a Gaussian INLA model with an annual second-order
+random walk (RW2) trend and a cyclic monthly RW1 seasonal effect. RW2 smooths
+changes in slope, while allowing a linear trend. The annual trend uses one latent
+value per calendar year, keeping each fit small. Municipalities have independent
+fits and smoothing parameters; there is no spatial pooling.
+
+Unlike the previous GAM, this model assumes independent observation errors
+conditional on the trend and seasonality; it does not include residual AR1
+correlation. Check residual autocorrelation before interpreting uncertainty.
+
+```{r}
+#| label: setup
+list_of_packages <- c("tidyverse")
+new_packages <- setdiff(list_of_packages, rownames(installed.packages()))
+if (length(new_packages)) install.packages(new_packages)
+if (!requireNamespace("INLA", quietly = TRUE)) {
+  install.packages(
+    "INLA",
+    repos = c(CRAN = "https://cloud.r-project.org",
+              INLA = "https://inla.r-inla-download.org/R/stable")
+  )
+}
+library(tidyverse)
+library(INLA)
+
+input_file <- "/home/rodriguesms/Dados/NDVI/compiled/2026_NDVI_combined.csv"
+output_dir <- dirname(input_file)
+# NULL fits all municipalities; use e.g. c("1200013", "1200054") for a trial.
+municipality_ids <- NULL
+# Keep thread use bounded. Fits run sequentially and only summaries are retained.
+inla_threads <- "2:1"
+```
+
+# Prepare monthly municipality observations
+
+```{r}
+#| label: prepare-data
+ndvi_raw <- read_csv(
+  input_file,
+  col_types = cols(CD_MUN = col_character()),
+  show_col_types = FALSE
+)
+stopifnot(all(c("CD_MUN", "date", "mean_ndvi") %in% names(ndvi_raw)))
+ndvi_data <- ndvi_raw |>
+  transmute(CD_MUN, date = as.Date(lubridate::floor_date(ymd(date), "month")),
+            mean_ndvi) |>
+  filter(!is.na(CD_MUN), !is.na(date), is.finite(mean_ndvi)) |>
+  group_by(CD_MUN, date) |>
+  summarise(ndvi_mean = mean(mean_ndvi), .groups = "drop") |>
+  mutate(cod_uf = str_sub(CD_MUN, 1, 2),
+         year = year(date), month = month(date)) |>
+  arrange(CD_MUN, date)
+
+if (!is.null(municipality_ids)) {
+  ndvi_data <- filter(ndvi_data, CD_MUN %in% municipality_ids)
+}
+if (!nrow(ndvi_data)) stop("No finite NDVI observations for the selected municipalities.")
+```
+
+# Fit an INLA random walk for each municipality
+
+Calendar years, including missing years, determine the RW2 spacing. Missing
+observations are omitted, but missing years within a municipality's observed range
+remain in its latent trend. At least three observed years are required. Each
+scaled random walk has a PC precision prior with `P(SD > 0.1) = 0.01`, in the input
+NDVI units (expected to be approximately -1 to 1). Review this prior if the input
+uses a different scale.
+
+```{r}
+#| label: model-function
+fit_municipality <- function(d) {
+  years <- seq.int(min(d$year), max(d$year))
+  if (n_distinct(d$year) < 3L) stop("RW2 requires at least three observed years.")
+  d$year_index <- match(d$year, years)
+  d$season_index <- d$month
+
+  fit <- INLA::inla(
+    ndvi_mean ~ 1 +
+      f(year_index, model = "rw2", values = seq_along(years),
+        constr = TRUE, scale.model = TRUE,
+        hyper = list(prec = list(prior = "pc.prec", param = c(0.1, 0.01)))) +
+      f(season_index, model = "rw1", values = 1:12, cyclic = TRUE,
+        constr = TRUE, scale.model = TRUE,
+        hyper = list(prec = list(prior = "pc.prec", param = c(0.1, 0.01)))),
+    family = "gaussian", data = d, num.threads = inla_threads,
+    control.compute = list(dic = FALSE, waic = FALSE, cpo = FALSE,
+                           return.marginals = FALSE),
+    control.predictor = list(compute = FALSE),
+    verbose = FALSE
+  )
+
+  trend <- fit$summary.random$year_index
+  seasonal_mean <- mean(fit$summary.random$season_index$mean)
+  annual <- tibble(
+    CD_MUN = d$CD_MUN[[1]], cod_uf = d$cod_uf[[1]], year = years,
+    n_months = tabulate(d$year_index, nbins = length(years)),
+    # Average over all 12 seasonal effects, including unobserved months.
+    ndvi_trend = fit$summary.fixed["(Intercept)", "mean"] +
+      trend$mean[match(seq_along(years), trend$ID)] + seasonal_mean
+  ) |>
+    mutate(
+      # Backward differences: NDVI/year and NDVI/year^2, respectively.
+      slope = ndvi_trend - lag(ndvi_trend),
+      slope_change = slope - lag(slope)
+    )
+
+  summary <- annual |>
+    summarise(
+      CD_MUN = first(CD_MUN), cod_uf = first(cod_uf),
+      first_year = first(year), last_year = last(year),
+      n_observations = sum(n_months),
+      ndvi_start = first(ndvi_trend), ndvi_end = last(ndvi_trend),
+      total_change = ndvi_end - ndvi_start,
+      overall_slope = total_change / (last_year - first_year),
+      slope_start = slope[[2]], slope_end = last(slope),
+      slope_change = slope_end - slope_start
+    )
+  list(annual = annual, summary = summary)
+}
+```
+
+```{r}
+#| label: fit-municipalities
+municipality_data <- split(ndvi_data, ndvi_data$CD_MUN)
+results <- vector("list", length(municipality_data))
+failures <- vector("list", length(municipality_data))
+for (i in seq_along(municipality_data)) {
+  id <- names(municipality_data)[[i]]
+  if (i == 1L || i %% 100L == 0L) {
+    message(sprintf("Fitting municipality %s (%d/%d)", id, i, length(results)))
+  }
+  results[[i]] <- tryCatch(
+    fit_municipality(municipality_data[[i]]),
+    error = function(e) {
+      failures[[i]] <<- tibble(CD_MUN = id, error = conditionMessage(e))
+      # Single list element so a failed fit does not shrink the results list.
+      list(annual = NULL, summary = NULL)
+    }
+  )
+}
+ndvi_annual_trend <- bind_rows(lapply(results, `[[`, "annual"))
+ndvi_slope <- bind_rows(lapply(results, `[[`, "summary"))
+ndvi_fit_failures <- bind_rows(tibble(CD_MUN = character(), error = character()),
+                              bind_rows(failures))
+if (nrow(ndvi_fit_failures)) {
+  warning(sprintf("%d municipality fits failed; inspect ndvi_fit_failures.",
+                  nrow(ndvi_fit_failures)))
+}
+if (!nrow(ndvi_slope)) stop("No successful fits. Inspect ndvi_fit_failures.")
+```
+
+# Export trends and slope changes
+
+All estimates are posterior means, not significance tests or credible intervals.
+`overall_slope` is the endpoint change divided by elapsed years (NDVI/year).
+In the annual file, `slope` is the change from the preceding year and
+`slope_change` is its second difference (NDVI/year²). In the municipality summary,
+`slope_change` is the final annual slope minus the initial annual slope
+(NDVI/year). Positive values indicate that the slope became more positive.
+The first annual slope and first two second differences are undefined (`NA`).
+Years with `n_months = 0` are interpolated by the random walk. Endpoint years with
+partial coverage require more reliance on the seasonal model.
+
+```{r}
+#| label: export-results
+# Distinct filenames preserve earlier state-level GAM output.
+# Trial selections also get separate filenames from the full Brazil run.
+output_suffix <- if (is.null(municipality_ids)) "" else "_subset"
+write_csv(ndvi_slope, file.path(output_dir, paste0("2026_NDVI_slope_INLA_municipality", output_suffix, ".csv")))
+write_csv(ndvi_annual_trend, file.path(output_dir, paste0("2026_NDVI_annual_trend_INLA_municipality", output_suffix, ".csv")))
+write_csv(ndvi_fit_failures, file.path(output_dir, paste0("2026_NDVI_INLA_fit_failures", output_suffix, ".csv")))
+ndvi_slope
+```
+
+Model reference: [R-INLA RW2 documentation](https://inla.r-inla-download.org/r-inla.org/doc/latent/rw2.pdf).

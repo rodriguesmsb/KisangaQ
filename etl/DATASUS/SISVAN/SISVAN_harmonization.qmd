@@ -1,0 +1,92 @@
+---
+title: "SISVAN harmonization"
+format: html
+editor_options:
+  chunk_output_type: console
+---
+
+Compile the SISVAN nutritional status microdata (`~/Dados/SISVAN/*.zip`) into a
+single harmonized dataset, recoding the variables with the SISVAN dictionary
+(`~/Dados/SISVAN/dicionario/Dicionario_SISVAN.pdf`).
+
+Each yearly csv has 7-17 GB (~90 GB in total), so the files are streamed from
+the zips in chunks and written as a parquet dataset partitioned by year
+(`ano=<year>/part-*.parquet`). The partitions are read back as one dataset
+with `arrow::open_dataset()`.
+
+```{r}
+#| label: setup
+rm(list = ls())
+libraries <- c(
+  "tidyverse", "data.table", "arrow"
+)
+
+#load and install packages
+for(lib in libraries) {
+  if (!require(lib, character.only = TRUE)) {
+    install.packages(lib, dependencies = TRUE)
+    library(lib, character.only = TRUE)
+  }
+}
+
+#load helper functions to read and recode the SISVAN files
+source("/functions/harmonize_sisvan.R")
+
+sisvan_dir <- "~/Dados/SISVAN"
+out_dir <- file.path(sisvan_dir, "compiled", "sisvan_harmonized")
+```
+
+
+```{r}
+#| label: compile
+#list zip files (one per year)
+sisvan_files <- list.files(sisvan_dir, pattern = "\\.zip$", full.names = TRUE)
+
+#years already compiled are skipped. Each year takes several minutes.
+#to redo a year delete its ano=<year> folder (or call compile_sisvan_zip directly)
+done <- file.exists(file.path(
+  out_dir, paste0("ano=", str_extract(basename(sisvan_files), "\\d{4}"))
+))
+walk(sisvan_files[!done], compile_sisvan_zip, out_dir = out_dir)
+```
+
+
+```{r}
+#| label: check
+#read the compiled data as a single dataset
+sisvan_data <- open_dataset(out_dir)
+sisvan_data
+
+#rows per year
+sisvan_data %>%
+  count(ano) %>%
+  arrange(ano) %>%
+  collect()
+
+#check recoded categories
+sisvan_data %>%
+  count(ano, raca_cor) %>%
+  collect() %>%
+  pivot_wider(names_from = ano, values_from = n)
+
+sisvan_data %>%
+  count(ano, fase_vida) %>%
+  collect() %>%
+  pivot_wider(names_from = ano, values_from = n)
+
+sisvan_data %>%
+  count(ano, estado_nutri_adulto) %>%
+  collect() %>%
+  pivot_wider(names_from = ano, values_from = n)
+
+#height must be in centimeters in every year
+sisvan_data %>%
+  group_by(ano) %>%
+  summarise(
+    altura_mediana = median(altura_cm, na.rm = TRUE),
+    peso_mediano = median(peso_kg, na.rm = TRUE),
+    imc_mediano = median(imc, na.rm = TRUE)
+  ) %>%
+  arrange(ano) %>%
+  collect()
+```
