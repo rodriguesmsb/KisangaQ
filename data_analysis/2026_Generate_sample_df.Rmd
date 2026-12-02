@@ -53,6 +53,37 @@ write_csv(burn, "~/Hubic/Analise_de_dados/KisangaQ_web/data/samples/burn_sample.
 ```
 
 
+```{r}
+#SINAN: 10 random rows of each compiled disease (etl/DATASUS/SINAN/Compile_SINAN.Rmd)
+library(arrow)
+
+sample_sinan <- function(dir, n = 10) {
+  #one parquet file per year: draw rows over all years without loading them all
+  files <- list.files(dir, pattern = "\\.parquet$", full.names = TRUE)
+  rows_per_file <- map_int(files, ~ ParquetFileReader$create(.x)$num_rows)
+  rows <- sort(sample(sum(rows_per_file), min(n, sum(rows_per_file))))
+  file_id <- findInterval(rows - 1, cumsum(c(0, rows_per_file)))
+  row_in_file <- rows - cumsum(c(0, rows_per_file))[file_id]
+
+  map_dfr(unique(file_id), function(i) {
+    read_parquet(files[i]) %>%
+      slice(row_in_file[file_id == i])
+  })
+}
+
+sinan_dirs <- c(Sys.glob("~/Dados/SINAN/*/compiled/sinan_*"),
+                Sys.glob("~/Dados/SINAN/*/*/compiled/sinan_*"))
+
+for (dir in sinan_dirs) {
+  #folder sinan_<code> -> <code>_sample.csv
+  code <- str_remove(basename(dir), "^sinan_")
+  write_csv(sample_sinan(dir),
+            paste0("~/Hubic/Analise_de_dados/KisangaQ_web/data/samples/",
+                   code, "_sample.csv"))
+}
+```
+
+
 
 
 

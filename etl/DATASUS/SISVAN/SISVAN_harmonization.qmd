@@ -30,7 +30,7 @@ for(lib in libraries) {
 }
 
 #load helper functions to read and recode the SISVAN files
-source("/functions/harmonize_sisvan.R")
+source("functions/harmonize_sisvan.R")
 
 sisvan_dir <- "~/Dados/SISVAN"
 out_dir <- file.path(sisvan_dir, "compiled", "sisvan_harmonized")

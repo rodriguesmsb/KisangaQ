@@ -1,18 +1,28 @@
 ---
-title: "Analysis"
+title: "Compile SINAN"
 output: html_document
 date: "2026-03-21"
-editor_options: 
+editor_options:
   chunk_output_type: console
 ---
 
+Compiles every disease in ~/Dados/SINAN into one dataset per disease and
+harmonizes the fields shared by all notifications, following
+~/Dados/SINAN/DIC_DADOS_NET---Notificao-Individual_rev.pdf.
+All other columns are kept, to be recoded with each disease dictionary.
+
+Output: ~/Dados/SINAN/<disease folder>/compiled/sinan_<code>/, one parquet
+file per year.
 
 
 ```{r}
 rm(list = ls())
 libraries <- c(
-  "tidyverse", "lubridate", "read.dbc", "readr"
+  "tidyverse", "lubridate", "read.dbc", "readr", "arrow"
 )
+
+# read.dbc is not on CRAN for R >= 4.6; if it fails to install use:
+# remotes::install_github("danicat/read.dbc")
 
 #load and install packages
 for(lib in libraries) {
@@ -22,37 +32,60 @@ for(lib in libraries) {
   }
 }
 
-#load helper function to read multiple files
-source("~/Hubic/Analise_de_dados/Kisanga/scripts/etl/DATASUS/datasus/read_files/datasus_io.R")
+#load helper functions to read and harmonize the files
+source("functions/datasus_io.R")
+source("functions/harmonize_sinan.R")
+
+sinan_root <- "~/Dados/SINAN"
 ```
 
 
 ```{r}
-sinan_tube <- read_datasus_files("SINAN/TUBE", extension = "dbc")
-write_csv(sinan_tube, "~/Dados/SINAN/TUBE/compiled/2026_sinan_tube.csv")
+#diseases available: every 4 letter code with yearly files (<CODE>BR<yy>.*)
+catalog <- read_csv(file.path(sinan_root, "SINAN_FINAIS_catalog.csv"),
+                    show_col_types = FALSE) %>%
+  select(agravo = Prefix, doenca = `Doença/Agravo (pt-BR)`)
 
-sinan_hanseniase <- read_datasus_files("SINAN/HANS", extension = "dbc")
-write_csv(sinan_hanseniase, "~/Dados/SINAN/HANS/compiled/2026_sinan_hanseniase.csv")
+agravos <- list.files(sinan_root, pattern = "^[A-Z]{4}BR\\d{2}\\.",
+                      recursive = TRUE) %>%
+  str_subset("/compiled/", negate = TRUE) %>%
+  basename() %>%
+  str_sub(1, 4) %>%
+  unique() %>%
+  sort()
 
-sinan_animais_peconhentos <- read_datasus_files("SINAN/ANIM", extension = "zip")
-write_csv(sinan_animais_peconhentos, "~/Dados/SINAN/ANIM/compiled/2026_sinan_animais_peconhentos.csv")
+#files that will be compiled (one per year)
+arquivos <- map_dfr(agravos, ~ list_sinan_files(.x, sinan_root) %>%
+                      mutate(agravo = .x)) %>%
+  left_join(catalog, by = "agravo")
 
-sinan_violencia <- read_datasus_files("SINAN/VIOL", extension = "dbc")
-write_csv(sinan_violencia, "~/Dados/SINAN/VIOL/compiled/2026_sinan_violencia.csv")
+arquivos %>%
+  group_by(agravo, doenca) %>%
+  summarise(anos = paste(min(ano), max(ano), sep = "-"),
+            n_arquivos = n(), .groups = "drop")
+```
 
+
+```{r}
+#compile and harmonize each disease
+resumo <- map_dfr(agravos, compile_sinan, root = sinan_root)
+
+resumo %>%
+  group_by(agravo) %>%
+  summarise(anos = n(), linhas = sum(linhas), colunas = max(colunas))
+```
+
+
+```{r}
+#example: read one compiled disease
+tube <- open_dataset(file.path(sinan_root, "TUBE/compiled/sinan_tube"),
+                     unify_schemas = TRUE) %>%
+  collect()
+
+tube %>%
+  select(nu_ano, dt_notific, nu_idade_n, idade_anos, cs_sexo, cs_gestant,
+         cs_raca, cs_escol_n, id_mn_resi)
 
 #clean up environment
 rm(list = ls())
 ```
-
-
-
-
-
-
-
-
-
-
-
-
